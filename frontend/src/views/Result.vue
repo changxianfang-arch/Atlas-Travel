@@ -6,6 +6,25 @@
         ← 返回首页
       </AButton>
       <ASpace size="middle" wrap>
+        <template v-if="tripPlan && !editMode">
+          <span
+            role="status"
+            :style="{
+              color:
+                archiveState === 'failed' || archiveState === 'conflict'
+                  ? '#994113'
+                  : '#176455',
+            }"
+            >{{ archiveText[archiveState] }}</span
+          >
+          <AButton
+            v-if="!['saved', 'pending'].includes(archiveState)"
+            @click="persist(tripPlan, true)"
+            >{{
+              archiveState === "conflict" ? "另存一份" : "保存到本机"
+            }}</AButton
+          >
+        </template>
         <AButton v-if="!editMode" @click="toggleEditMode" type="default">
           ✏️ 编辑行程
         </AButton>
@@ -59,10 +78,7 @@
                 第{{ day.day_index + 1 }}天
               </AMenuItem>
             </ASubMenu>
-            <AMenuItem
-              key="weather"
-              v-if="tripPlan.weather_info && tripPlan.weather_info.length > 0"
-            >
+            <AMenuItem key="weather">
               <span>🌤️ 天气信息</span>
             </AMenuItem>
           </AMenu>
@@ -112,6 +128,19 @@
             </div>
           </details>
         </div>
+        <TokenPanel
+          v-if="tripPlan.usage || tripPlan.revisionUsage?.length"
+          :base="tripPlan.usage"
+          :changes="tripPlan.revisionUsage || []"
+        />
+        <GuidePanel :plan="tripPlan" />
+        <ReviseDay
+          ref="revisionPanel"
+          @usage="recordUsage"
+          v-if="!editMode && tripPlan.budget"
+          :plan="tripPlan"
+          @change="applyRevision"
+        />
         <!-- 顶部信息区:左侧概览+预算,右侧地图 -->
         <div class="top-info-section">
           <!-- 左侧:行程概览和预算明细 -->
@@ -458,47 +487,12 @@
           </ACollapse>
         </ACard>
 
-        <ACard
-          id="weather"
-          v-if="tripPlan.weather_info && tripPlan.weather_info.length > 0"
-          title="天气信息"
-          style="margin-top: 20px"
-          :bordered="false"
-        >
-          <AList
-            :data-source="tripPlan.weather_info"
-            :grid="{ gutter: 16, xs: 1, sm: 2, md: 3, lg: 3, xl: 3, xxl: 3 }"
-          >
-            <template #renderItem="{ item }">
-              <AListItem>
-                <ACard size="small" class="weather-card">
-                  <div class="weather-date">{{ item.date }}</div>
-                  <div class="weather-info-row">
-                    <span class="weather-icon">☀️</span>
-                    <div>
-                      <div class="weather-label">白天</div>
-                      <div class="weather-value">
-                        {{ item.day_weather }} {{ item.day_temp }}°C
-                      </div>
-                    </div>
-                  </div>
-                  <div class="weather-info-row">
-                    <span class="weather-icon">🌙</span>
-                    <div>
-                      <div class="weather-label">夜间</div>
-                      <div class="weather-value">
-                        {{ item.night_weather }} {{ item.night_temp }}°C
-                      </div>
-                    </div>
-                  </div>
-                  <div class="weather-wind">
-                    💨 {{ item.wind_direction }} {{ item.wind_power }}
-                  </div>
-                </ACard>
-              </AListItem>
-            </template>
-          </AList>
-        </ACard>
+        <TripWeather
+          :plan="tripPlan"
+          :editing="editMode"
+          @update="updateWeather"
+          @adjust="adjustWeather"
+        />
       </div>
     </div>
 
@@ -524,7 +518,6 @@ import { ref, onMounted, nextTick, onUnmounted } from "vue";
 import { useRouter } from "vue-router";
 import { message } from "ant-design-vue";
 import { DownOutlined } from "@ant-design/icons-vue";
-import AMapLoader from "@amap/amap-jsapi-loader";
 import {
   Affix as AAffix,
   BackTop as ABackTop,
@@ -549,10 +542,44 @@ import {
 } from "ant-design-vue";
 
 import { browserPhoto, setMapSearch } from "./mapSearch";
+import { defineAsyncComponent } from "vue";
 import TravelScene from "./TravelScene.vue";
 import Nearby from "./Nearby.vue";
+const GuidePanel = defineAsyncComponent(() => import("./GuidePanel.vue"));
 import type { TripPlan } from "@/types";
+import { useArchive } from "@/services/memory";
+const { state: archiveState, persist } = useArchive();
+const archiveText = {
+  new: "离线示例",
+  saved: "✓ 已保存到本机",
+  pending: "正在保存…",
+  failed: "未写入本机，请重试",
+  conflict: "原行程已更新或删除",
+};
 
+const TripWeather = defineAsyncComponent(() => import("./TripWeather.vue"));
+const revisionPanel = ref<{ suggest: (i: number, note: string) => boolean }>();
+function adjustWeather(i: number, note: string) {
+  if (!revisionPanel.value?.suggest(i, note))
+    message.info("请先处理当前的修改要求，再调整天气安排");
+}
+function updateWeather(
+  weather: import("@/types").WeatherInfo[],
+  meta: import("@/types").WeatherMeta,
+) {
+  if (!tripPlan.value) return;
+  for (const p of [tripPlan.value, originalPlan.value]) {
+    if (p) {
+      p.weather_info = weather;
+      p.weather_meta = meta;
+    }
+  }
+  persist(
+    editMode.value && originalPlan.value ? originalPlan.value : tripPlan.value,
+  );
+}
+const TokenPanel = defineAsyncComponent(() => import("./TokenPanel.vue"));
+const ReviseDay = defineAsyncComponent(() => import("./ReviseDay.vue"));
 const router = useRouter();
 const tripPlan = ref<TripPlan | null>(null);
 const editMode = ref(false);
@@ -575,6 +602,7 @@ onMounted(async () => {
   const data = sessionStorage.getItem("tripPlan");
   if (data) {
     tripPlan.value = JSON.parse(data);
+    if (tripPlan.value && archiveState.value === "new") persist(tripPlan.value);
     activeDays.value = tripPlan.value?.days.map((d) => d.day_index) ?? [0];
     // 加载景点图片
 
@@ -585,6 +613,28 @@ onMounted(async () => {
     router.replace("/");
   }
 });
+
+function recordUsage(data: import("@/types").Usage) {
+  if (!tripPlan.value) return;
+  const entries = (tripPlan.value.revisionUsage ??= []);
+  if (!entries.some((e) => e.request_id === data.request_id))
+    entries.push(data);
+  persist(tripPlan.value);
+}
+function applyRevision(next: TripPlan) {
+  if (tripPlan.value) {
+    next.weather_meta = tripPlan.value.weather_meta;
+    next.weather_info = tripPlan.value.weather_info;
+  }
+  if (tripPlan.value?.revisionUsage)
+    next.revisionUsage = tripPlan.value.revisionUsage;
+  persist(next);
+  tripPlan.value = next;
+  map?.destroy();
+  map = null;
+  nextTick(() => initMap());
+  message.success("行程与预算已更新");
+}
 
 const goBack = () => {
   router.push("/");
@@ -613,9 +663,9 @@ const saveChanges = () => {
   editMode.value = false;
   // 更新sessionStorage
   if (tripPlan.value) {
-    sessionStorage.setItem("tripPlan", JSON.stringify(tripPlan.value));
+    persist(tripPlan.value);
   }
-  message.success("修改已保存");
+  message.success("修改已应用");
 
   // 重新初始化地图以反映更改
   if (map) {
@@ -720,6 +770,7 @@ const getMealLabel = (type: string): string => {
 };
 
 // 加载所有景点图片
+const fetchingPhotos = new Set<string>();
 const loadAttractionPhotos = async () => {
   if (!tripPlan.value) return;
 
@@ -730,10 +781,17 @@ const loadAttractionPhotos = async () => {
     ),
   ];
   const spots = tripPlan.value.days.flatMap((d) => d.attractions);
-  const ids = new Set<string>();
+  const ids = new Set(Object.values(attractionPhotos.value).map((p) => p.id));
   async function worker() {
     while (names.length) {
       const name = names.shift()!;
+      if (
+        fetchingPhotos.has(name) ||
+        attractionPhotos.value[name] ||
+        photoNotes.value[name]
+      )
+        continue;
+      fetchingPhotos.add(name);
       try {
         const loc = spots.find((a) => a.name === name)!.location;
         const r = await fetch(
@@ -755,6 +813,8 @@ const loadAttractionPhotos = async () => {
         }
       } catch {
         photoNotes.value[name] = "实景图查询失败";
+      } finally {
+        fetchingPhotos.delete(name);
       }
     }
   }
@@ -1104,8 +1164,7 @@ const initMap = async () => {
   const config = await fetch("/api/status")
     .then((r) => r.json())
     .catch(() => null);
-  if (config?.photos && !Object.keys(attractionPhotos.value).length)
-    void loadAttractionPhotos();
+  if (config?.photos) void loadAttractionPhotos();
   if (!config?.mapKey) {
     setMapSearch(null);
     return fallback();
@@ -1113,6 +1172,7 @@ const initMap = async () => {
   if (config.jsCode)
     (window as any)._AMapSecurityConfig = { securityJsCode: config.jsCode };
   try {
+    const { default: AMapLoader } = await import("@amap/amap-jsapi-loader");
     const AMap = await AMapLoader.load({
       key: config.mapKey, // 高德地图Web端(JS API) Key
       version: "2.0",
@@ -1373,57 +1433,6 @@ const drawRoutes = (AMap: any, attractions: any[]) => {
   font-weight: bold;
   font-size: 14px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-}
-
-/* 天气卡片样式 */
-.weather-card {
-  background: linear-gradient(135deg, #e0f7fa 0%, #b2ebf2 100%);
-  border: none !important;
-  transition: all 0.3s ease;
-}
-
-.weather-card:hover {
-  transform: translateY(-4px);
-  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.15);
-}
-
-.weather-date {
-  font-size: 16px;
-  font-weight: bold;
-  color: #00796b;
-  margin-bottom: 12px;
-  text-align: center;
-}
-
-.weather-info-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-
-.weather-icon {
-  font-size: 24px;
-}
-
-.weather-label {
-  font-size: 12px;
-  color: #666;
-}
-
-.weather-value {
-  font-size: 16px;
-  font-weight: 600;
-  color: #00796b;
-}
-
-.weather-wind {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(0, 121, 107, 0.2);
-  text-align: center;
-  color: #00796b;
-  font-size: 14px;
 }
 
 /* 回到顶部按钮 */

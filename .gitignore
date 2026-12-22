@@ -15,3 +15,6 @@ dist/
 .ruff_cache/
 .DS_Store
 *.zip
+
+backend/runtime/
+reports/

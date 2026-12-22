@@ -11,10 +11,12 @@ from time import perf_counter
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from ..models.schemas import Budget, TripPlan, WeatherInfo
+from ..models.schemas import Budget, TripPlan
+from ..services.forecast import forecast, amap_days
+from ..services import guides
 
 ROLES = {"spots": "景点", "weather": "天气", "hotels": "住宿"}
-LABELS = {**ROLES, "mcp": "高德 MCP", "plan": "行程规划", "verify": "日期与费用核验"}
+LABELS = {**ROLES, "mcp": "高德 MCP", "plan": "行程规划", "verify": "日期与费用核验", "guides": "本地攻略"}
 
 
 def dates(req):
@@ -23,23 +25,7 @@ def dates(req):
 
 
 def weather_rows(rows, req):
-    valid = {}
-    for row in rows:
-        try:
-            if row["date"] not in dates(req) or not row.get("dayweather"):
-                continue
-            item = WeatherInfo(
-                date=row["date"],
-                day_weather=row["dayweather"],
-                night_weather=row["nightweather"],
-                day_temp=int(row["daytemp"]),
-                night_temp=int(row["nighttemp"]),
-                wind_direction=row.get("daywind", ""),
-                wind_power=row.get("daypower", ""),
-            )
-            valid[item.date] = item
-        except (KeyError, ValueError, TypeError):
-            continue
+    valid = amap_days(rows, dates(req))
     return [valid[d] for d in sorted(valid)]
 
 
@@ -51,10 +37,12 @@ def checked_plan(raw, req, forecasts):
     data = json.loads(text[start : end + 1])
     if not isinstance(data, dict):
         raise ValueError("需要 JSON 对象")
-    data["weather_info"] = [w.model_dump() for w in forecasts]
+    data["weather_info"] = [w.model_dump(exclude_none=True) for w in forecasts]
     data["budget"] = {"total_transportation": data["budget"]["total_transportation"]}
     data["budget_limit"] = req.budget_limit
     data["trace"] = []
+    data.pop("guides", None)
+    data.pop("day_guides", None)
     plan = TripPlan.model_validate(data)
     if (plan.city, plan.start_date, plan.end_date) != (
         req.city,
@@ -187,10 +175,13 @@ async def collect(req, emit):
 
 
 def fetch_sources(req, report):
-    return asyncio.run(collect(req, report))
+    evidence = asyncio.run(collect(req, report))
+    report("weather", "按出行日期匹配预报，缺失日期尝试补查", "running")
+    evidence["forecast"] = forecast(req.city, dates(req), evidence["weather"])
+    return evidence
 
 
-def run(req, agents, emit, retrieve=fetch_sources):
+def run(req, agents, emit, retrieve=fetch_sources, *, repair=True):
     started = perf_counter()
     trace = []
 
@@ -207,17 +198,32 @@ def run(req, agents, emit, retrieve=fetch_sources):
 
     report("mcp", "连接高德，查询景点、预报及住宿", "running")
     evidence = retrieve(req, report)
-    return compose(req, agents, evidence, report, trace)
+    return compose(req, agents, evidence, report, trace, repair=repair)
 
 
-def compose(req, agents, evidence, report, trace):
-    forecasts = weather_rows(evidence["weather"], req)
+def compose(req, agents, evidence, report, trace, *, repair=True):
+    live = evidence.get("forecast")
+    forecasts = live["weather_info"] if live else weather_rows(evidence["weather"], req)
+    if live and any(w.source == "open-meteo" for w in forecasts):
+        report(
+            "weather",
+            "Open-Meteo 已补充 "
+            + str(sum(w.source == "open-meteo" for w in forecasts))
+            + " 天预报",
+        )
     report(
         "weather",
         f"预报覆盖 {len(forecasts)}/{req.travel_days} 天，缺失日期不推测",
         "ok" if len(forecasts) == req.travel_days else "partial",
     )
-    source = {**evidence, "weather": [w.model_dump() for w in forecasts]}
+    source = {
+        **evidence,
+        "weather": [w.model_dump(exclude_none=True) for w in forecasts],
+    }
+    hits = guides.search(req.city, " ".join(req.preferences or []),
+                         priority=req.free_text_input or "")
+    report("guides", f"检索到 {len(hits)} 条本地攻略" if hits else "未匹配本地攻略，继续常规规划")
+    references = guides.context(hits, dates(req))
     context = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         pending = {}
@@ -232,6 +238,7 @@ def compose(req, agents, evidence, report, trace):
                     preferences=req.preferences,
                     special_requests=req.free_text_input,
                     evidence=source[key],
+                    **(references if key == "spots" else {}),
                 ),
                 ensure_ascii=False,
             )
@@ -252,6 +259,7 @@ def compose(req, agents, evidence, report, trace):
             "dates": dates(req),
             "expert_notes": context,
             "forecasts": source["weather"],
+            **references,
         },
         ensure_ascii=False,
     )
@@ -267,12 +275,16 @@ def compose(req, agents, evidence, report, trace):
             plan = checked_plan(raw, req, forecasts)
             break
         except (ValueError, TypeError, KeyError, AttributeError):
-            if attempt:
+            if attempt or not repair:
                 raise ValueError("模型未能提供完整行程") from None
             prompt += "\n请完全重写。严格匹配城市、起止日期和每日日期，每天包含景点和三餐，非末日提供酒店，费用为非负整数。"
     report(
         "verify",
         f"{len(plan.days)} 天 · {len(plan.days) - 1} 晚 · 估算 ¥{plan.budget.total}",
     )
+    plan.weather_meta = (
+        {k: v for k, v in live.items() if k != "weather_info"} if live else None
+    )
+    plan.guides = hits
     plan.trace = trace.copy()
     return plan

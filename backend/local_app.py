@@ -16,6 +16,10 @@ load_dotenv(ROOT / ".env")
 os.environ["CORS_ORIGINS"] = "http://127.0.0.1:8130"
 from app.api.main import app
 from app.models.schemas import TripPlan
+from app.services import guides
+from app.api.routes.memory import router as memory_router
+
+app.include_router(memory_router)
 
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
@@ -33,6 +37,7 @@ def page():
 def status():
     required = ["LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL_ID", "AMAP_API_KEY"]
     return dict(
+        guideCities=guides.coverage(),
         missing=[k for k in required if not os.getenv(k, "").strip()],
         mapKey=os.getenv("AMAP_WEB_JS_KEY", ""),
         jsCode=os.getenv("AMAP_JS_CODE", ""),
@@ -111,6 +116,7 @@ def demo():
         )
     return dict(
         budget_limit=800,
+        guides=[g.model_dump(mode="json") for g in guides.search("北京", "故宫 什刹海")],
         city="北京",
         start_date=str(start),
         end_date=str(start + timedelta(days=1)),

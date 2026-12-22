@@ -3,21 +3,36 @@
 import json
 import math
 import os
-from datetime import date
+from datetime import date, timedelta
 from itertools import permutations
 from queue import Queue
 from threading import Thread
 from typing import Annotated
 
+from pydantic import BaseModel, Field
+from ...services.forecast import forecast
+from ...services import guides
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
 
 from ...agents.trip_planner_agent import get_trip_planner_agent
+from ...agents.revise import Revision, revise, validate_scope
 from ...services.planner_stream import PlanningFailure
 from ...models.schemas import Location, TripPlanResponse, TripRequest
 
 router = APIRouter(prefix="/trip", tags=["旅行规划"])
 REQUIRED = ("LLM_MODEL_ID", "LLM_BASE_URL", "LLM_API_KEY", "AMAP_API_KEY")
+
+
+class GuideQuery(BaseModel):
+    city: str = Field(min_length=1, max_length=60)
+    preferences: list[Annotated[str, Field(max_length=50)]] = Field(default_factory=list, max_length=20)
+    note: str = Field(default="", max_length=1000)
+
+
+@router.post("/guides")
+def preview_guides(request: GuideQuery):
+    return guides.search(request.city, " ".join(request.preferences), priority=request.note)
 
 
 def validate(request):
@@ -61,6 +76,28 @@ def plan_trip(request: TripRequest) -> TripPlanResponse:
     return generate(request)
 
 
+@router.post("/revise")
+def revise_day(request: Revision):
+    try:
+        validate_scope(request)
+    except ValueError:
+        raise HTTPException(422, "请核对所选天数，每次只调整一天") from None
+    if not request.plan.overall_suggestions.startswith("离线示例") and any(
+        not os.getenv(k, "").strip() for k in REQUIRED[:3]
+    ):
+        raise HTTPException(503, "请先配置行程模型再重启服务")
+    try:
+        return revise(request)
+    except PlanningFailure as exc:
+        raise HTTPException(502, str(exc)) from None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(
+            422, "未获得有效的单日方案，请只描述当天的景点或餐食修改。原行程已保留。"
+        ) from None
+    except Exception:
+        raise HTTPException(502, "暂时无法调整，原行程已保留，请稍后再试") from None
+
+
 def events(request):
     queue = Queue()
 
@@ -86,6 +123,25 @@ def stream(request: TripRequest):
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+class WeatherRequest(BaseModel):
+    city: str = Field(min_length=1, max_length=60)
+    start_date: date
+    travel_days: int = Field(ge=1, le=30, strict=True)
+
+
+@router.post("/weather")
+def refresh_weather(request: WeatherRequest):
+    if not request.city.strip() or request.start_date > date.max - timedelta(
+        days=request.travel_days - 1
+    ):
+        raise HTTPException(422, "请检查目的地和出行日期")
+    days = [
+        (request.start_date + timedelta(days=i)).isoformat()
+        for i in range(request.travel_days)
+    ]
+    return forecast(request.city.strip(), days)
 
 
 @router.get("/health")

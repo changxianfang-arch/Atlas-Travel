@@ -1,8 +1,9 @@
 """数据模型定义"""
 
-from typing import List, Optional, Union
+from typing import List, Optional, Union, Literal
 
 from pydantic import BaseModel, Field, field_validator
+from ..services.guides import Guide
 
 # ============ 请求模型 ============
 
@@ -137,11 +138,16 @@ class DayPlan(BaseModel):
 class WeatherInfo(BaseModel):
     """天气信息"""
 
+    source: Literal["amap", "open-meteo"] = "amap"
+    condition: str | None = None
+    high: int | None = None
+    low: int | None = None
+
     date: str = Field(..., description="日期 YYYY-MM-DD")
     day_weather: str = Field(default="", description="白天天气")
     night_weather: str = Field(default="", description="夜间天气")
-    day_temp: Union[int, str] = Field(default=0, description="白天温度")
-    night_temp: Union[int, str] = Field(default=0, description="夜间温度")
+    day_temp: Union[int, str, None] = Field(default=None, description="白天温度")
+    night_temp: Union[int, str, None] = Field(default=None, description="夜间温度")
     wind_direction: str = Field(default="", description="风向")
     wind_power: str = Field(default="", description="风力")
 
@@ -170,6 +176,10 @@ class Budget(BaseModel):
 
 
 class TripPlan(BaseModel):
+    guides: list[Guide] = Field(default_factory=list)
+    day_guides: dict[int, list[Guide]] = Field(default_factory=dict)
+    weather_meta: dict | None = None
+    usage: dict | None = None
     trace: list[dict] = Field(default_factory=list)
     budget_limit: int | None = None
     """旅行计划"""

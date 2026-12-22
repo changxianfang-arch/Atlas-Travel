@@ -1,5 +1,6 @@
 """Stream planning text internally. Only counters and safe errors reach clients."""
 
+from .usage import Meter
 import os
 import re
 from time import monotonic
@@ -12,7 +13,10 @@ class PlanningFailure(RuntimeError):
 
 
 class StreamingPlanner:
-    def __init__(self, instruction):
+    def __init__(self, instruction, meter=None, role="plan"):
+        self.meter = meter or Meter()
+        self.role = role
+        self.include_usage = True
         self.instruction = instruction
 
     def run(self, prompt, progress):
@@ -47,6 +51,25 @@ class StreamingPlanner:
             progress("plan", reason + "，正在重试整合，保留专家结果", "partial")
 
     def read(self, messages, progress):
+        try:
+            return self._stream(messages, progress)
+        except APIStatusError as exc:
+            if not (
+                self.include_usage
+                and exc.status_code in (400, 422)
+                and any(
+                    x in str(exc).lower() for x in ("stream_options", "include_usage")
+                )
+            ):
+                raise
+            self.include_usage = False
+            return self._stream(messages, progress)
+
+    def _stream(self, messages, progress):
+        with self.meter.call(self.role) as capture:
+            return self._consume(messages, progress, capture)
+
+    def _consume(self, messages, progress, capture):
         parts = []
         last = monotonic()
         with OpenAI(
@@ -60,8 +83,14 @@ class StreamingPlanner:
                 messages=messages,
                 temperature=0.25,
                 stream=True,
+                **(
+                    {"stream_options": {"include_usage": True}}
+                    if self.include_usage
+                    else {}
+                ),
             ) as stream:
                 for chunk in stream:
+                    capture(getattr(chunk, "usage", None))
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]

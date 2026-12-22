@@ -56,12 +56,23 @@ export interface DayPlan {
   meals: Meal[];
 }
 
+export interface WeatherMeta {
+  checked_at: string;
+  issues: string[];
+  outside: string[];
+  changes?: Record<string, string>;
+  stale?: string[];
+}
 export interface WeatherInfo {
+  source?: "amap" | "open-meteo";
+  condition?: string | null;
+  high?: number | null;
+  low?: number | null;
   date: string;
   day_weather: string;
   night_weather: string;
-  day_temp: number;
-  night_temp: number;
+  day_temp: number | null;
+  night_temp: number | null;
   wind_direction: string;
   wind_power: string;
 }
@@ -73,7 +84,38 @@ export interface Trace {
   detail: string;
   ms: number;
 }
+interface Counts {
+  input: number | null;
+  output: number | null;
+  total: number | null;
+  ms: number;
+}
+export interface Usage extends Counts {
+  request_id: string;
+  operation: string;
+  missing: number;
+  calls: (Counts & { role: string; ok: boolean })[];
+}
+export interface Guide {
+  match_reason?: string | null;
+  title: string;
+  source: string;
+  url: string;
+  city: string;
+  aliases: string[];
+  checked: string;
+  note: string;
+  closed?: number | null;
+  kind: string;
+}
 export interface TripPlan {
+  guides?: Guide[];
+  day_guides?: Record<number, Guide[]>;
+  weather_meta?: WeatherMeta | null;
+  usage?: Usage | null;
+  revisionUsage?: Usage[];
+  changes?: Record<number, string[]>;
+  originalPreferences?: string;
   budget_limit?: number | null;
   trace?: Trace[];
   city: string;
@@ -102,3 +144,4 @@ export interface TripPlanResponse {
   message: string;
   data?: TripPlan;
 }
+

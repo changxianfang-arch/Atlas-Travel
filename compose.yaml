@@ -1,0 +1,21 @@
+services:
+  atlas:
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:8130:8130"
+    environment:
+      LLM_MODEL_ID: "${LLM_MODEL_ID:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      AMAP_API_KEY: "${AMAP_API_KEY:-}"
+      AMAP_WEB_JS_KEY: "${AMAP_WEB_JS_KEY:-}"
+      AMAP_JS_CODE: "${AMAP_JS_CODE:-}"
+      UNSPLASH_ACCESS_KEY: "${UNSPLASH_ACCESS_KEY:-}"
+    volumes:
+      - atlas-data:/atlas/backend/runtime
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  atlas-data:
